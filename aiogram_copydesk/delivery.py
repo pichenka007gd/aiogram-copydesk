@@ -44,13 +44,15 @@ async def replace_or_send(bot, chat, mid, was_photo, content, photo=None, *, sou
         return mid, result
     else:
         result = await bot.send_message(chat, **send_options, **data)
-    if mid:
-        try:
-            await bot.delete_message(chat, mid)
-        except TelegramAPIError:
-            logging.getLogger(__name__).warning("Old message could not be removed")
-            try:
-                await bot.edit_message_reply_markup(chat_id=chat, message_id=mid, reply_markup=None)
-            except TelegramAPIError:
-                logging.getLogger(__name__).warning("Old keyboard could not be retired")
     return result.message_id, result
+
+
+async def retire(bot, chat, mid):
+    try:
+        await bot.delete_message(chat, mid)
+    except TelegramAPIError:
+        logging.getLogger(__name__).warning("Old message could not be removed")
+        try:
+            await bot.edit_message_reply_markup(chat_id=chat, message_id=mid, reply_markup=None)
+        except TelegramAPIError:
+            logging.getLogger(__name__).warning("Old keyboard could not be retired")

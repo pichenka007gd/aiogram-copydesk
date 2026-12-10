@@ -1,3 +1,4 @@
+import asyncio
 import json
 import subprocess
 import unittest
@@ -7,7 +8,9 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
 from aiogram.filters.callback_data import CallbackData
+from aiogram.methods import EditMessageText
 from aiogram.types import InlineKeyboardButton
 
 from aiogram_copydesk import Conflict, Copydesk
@@ -39,6 +42,67 @@ CATALOG = {
 
 
 class Templates(unittest.TestCase):
+    def test_budget_upgrade_keeps_unsafe_draft_repairable_without_breaking_delivery(self):
+        root = Path(".wokr/tests")
+        root.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=root) as tmp:
+            ui = Copydesk(CATALOG, tmp)
+            draft = ui.screen("sample_screen")
+            rev = revision(draft)
+            draft.update(text="a" * 1020 + "{value}", photo="fixture")
+            ui.save("sample_screen", draft, rev)
+            ui.close()
+            new = json.loads(json.dumps(CATALOG))
+            new["sample_screen"]["fields"]["value"]["max_length"] = 12
+            with self.assertLogs("aiogram_copydesk.desk", level="WARNING"):
+                ui = Copydesk(new, tmp)
+            self.addCleanup(ui.close)
+            self.assertEqual(ui.needs_review, {"sample_screen"})
+            self.assertEqual(
+                ui.render("sample_screen", fields={"value": "1" * 12})["text"], "Value: " + "1" * 12
+            )
+            self.assertEqual(ui.screen("sample_screen")["photo"], "fixture")
+            draft = ui.screen("sample_screen")
+            rev = revision(draft)
+            with self.assertRaises(ValueError):
+                ui.save("sample_screen", draft, rev)
+            draft["text"] = "Saved {value}"
+            ui.save("sample_screen", draft, rev)
+            self.assertFalse(ui.needs_review)
+            self.assertEqual(ui.render("sample_screen", fields={"value": 0})["text"], "Saved 0")
+
+    def test_new_buttons_append_after_saved_rows_without_rewriting_history(self):
+        root = Path(".wokr/tests")
+        root.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=root) as tmp:
+            ui = Copydesk(CATALOG, tmp)
+            spec = ui.screen("sample_screen")
+            rev = revision(spec)
+            spec["rows"] = [["next", "open"]]
+            spec["buttons"]["next"]["text"] = "Renamed"
+            ui.save("sample_screen", spec, rev)
+            ui.close()
+            saved = (Path(tmp) / "history/screens.json").read_bytes()
+            new = json.loads(json.dumps(CATALOG))
+            for slot in ("help", "contacts"):
+                new["sample_screen"]["buttons"][slot] = {"text": slot, "description": slot}
+            fresh = Copydesk(new, None)
+            self.addCleanup(fresh.close)
+            self.assertEqual(
+                fresh.screen("sample_screen")["rows"], [["open"], ["next"], ["help"], ["contacts"]]
+            )
+            updated = Copydesk(new, tmp)
+            self.addCleanup(updated.close)
+            self.assertEqual(
+                updated.screen("sample_screen")["rows"], [["next", "open"], ["help"], ["contacts"]]
+            )
+            del new["sample_screen"]["buttons"]["next"]
+            new["sample_screen"]["rows"] = [["open"]]
+            reduced = Copydesk(new, tmp)
+            self.addCleanup(reduced.close)
+            self.assertEqual(reduced.screen("sample_screen")["rows"], [["open"], ["help"], ["contacts"]])
+            self.assertEqual((Path(tmp) / "history/screens.json").read_bytes(), saved)
+
     def test_entities_follow_utf16_offsets(self):
         text, entities = expand(
             "😀{value}⭐",
@@ -158,6 +222,97 @@ class Templates(unittest.TestCase):
 
 
 class Delivery(unittest.IsolatedAsyncioTestCase):
+    async def test_replacement_is_bound_before_old_photo_cleanup(self):
+        ui = Copydesk(CATALOG, None)
+        self.addCleanup(ui.close)
+        bot = AsyncMock()
+        bot.id = 1
+        bot.send_message.return_value.message_id = 21
+        old = SimpleNamespace(bot=bot, chat=SimpleNamespace(id=2), message_id=20, photo=True)
+        new = SimpleNamespace(bot=bot, chat=old.chat, message_id=21, photo=None)
+        ui.track(1, 2, 20, "sample_screen")
+        removing, release = asyncio.Event(), asyncio.Event()
+
+        async def delete(*args):
+            removing.set()
+            await release.wait()
+
+        bot.delete_message.side_effect = delete
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(ui.edit(old, "sample_screen", fields={"value": "A"}))
+            await removing.wait()
+            before = ui.lookup(1, 2, 21)
+            await ui.leave(new, "fixed")
+            release.set()
+        self.assertIsNone(ui.lookup(1, 2, 21))
+        self.assertEqual(before, "sample_screen")
+
+    async def test_uncertain_edit_is_not_reused_after_restart(self):
+        root = Path(".wokr/tests")
+        root.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=root) as tmp:
+            ui = Copydesk(CATALOG, tmp)
+            bot = AsyncMock()
+            bot.id = 1
+            bot.send_message.return_value.message_id = 21
+            old = SimpleNamespace(bot=bot, chat=SimpleNamespace(id=2), message_id=20, photo=None)
+            ui.track(1, 2, 20, "sample_screen")
+            method = EditMessageText(chat_id=2, message_id=20, text="fixed")
+            bot.edit_message_text.side_effect = TelegramNetworkError(method=method, message="fixture")
+            with self.assertRaises(TelegramNetworkError):
+                await ui.leave(old, "fixed")
+            ui.close()
+            ui = Copydesk(CATALOG, tmp)
+            self.addCleanup(ui.close)
+            bot.edit_message_text.side_effect = None
+            await ui.edit(old, "sample_screen", fields={"value": "A"})
+            bot.edit_message_text.assert_awaited_once()
+            bot.send_message.assert_awaited_once()
+            self.assertIsNone(ui.lookup(1, 2, 20))
+            self.assertEqual(ui.lookup(1, 2, 21), "sample_screen")
+
+    async def test_rejected_transition_restores_binding_but_timeout_does_not(self):
+        ui = Copydesk(CATALOG, None)
+        self.addCleanup(ui.close)
+        bot = AsyncMock()
+        bot.id = 1
+        msg = SimpleNamespace(bot=bot, chat=SimpleNamespace(id=2), message_id=20, photo=None)
+        method = EditMessageText(chat_id=2, message_id=20, text="fixed")
+        for error, expected in [(TelegramBadRequest, "sample_screen"), (TelegramNetworkError, None)]:
+            with self.subTest(error=error):
+                ui.track(1, 2, 20, "sample_screen")
+                bot.edit_message_text.side_effect = error(method=method, message="fixture")
+                with self.assertRaises(error):
+                    await ui.leave(msg, "fixed")
+                self.assertEqual(ui.lookup(1, 2, 20), expected)
+
+    async def test_edit_and_leave_are_ordered_per_message(self):
+        ui = Copydesk(CATALOG, None)
+        self.addCleanup(ui.close)
+        bot = AsyncMock()
+        bot.id = 1
+        msg = SimpleNamespace(bot=bot, chat=SimpleNamespace(id=2), message_id=20, photo=None)
+        started, release = asyncio.Event(), asyncio.Event()
+        calls = []
+
+        async def edit(**kwargs):
+            calls.append(kwargs["text"])
+            if kwargs["text"] == "Value: A":
+                started.set()
+                await release.wait()
+            return True
+
+        bot.edit_message_text.side_effect = edit
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(ui.edit(msg, "sample_screen", fields={"value": "A"}))
+            await started.wait()
+            tasks.create_task(ui.leave(msg, "fixed"))
+            await asyncio.sleep(0)
+            await ui.leave(SimpleNamespace(bot=bot, chat=msg.chat, message_id=21, photo=None), "other")
+            release.set()
+        self.assertEqual(calls, ["Value: A", "other", "fixed"])
+        self.assertIsNone(ui.lookup(1, 2, 20))
+
     async def test_unwritable_index_never_remaps_a_protected_screen(self):
         ui = Copydesk(CATALOG, None)
         self.addCleanup(ui.close)

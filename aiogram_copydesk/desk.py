@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 import logging
@@ -5,9 +6,21 @@ import os
 import sqlite3
 import subprocess
 import time
+from contextlib import asynccontextmanager
 from copy import deepcopy
 from pathlib import Path
+from weakref import WeakValueDictionary
 
+from aiogram.exceptions import (
+    TelegramBadRequest,
+    TelegramConflictError,
+    TelegramEntityTooLarge,
+    TelegramForbiddenError,
+    TelegramMigrateToChat,
+    TelegramNotFound,
+    TelegramRetryAfter,
+    TelegramUnauthorizedError,
+)
 from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -15,8 +28,8 @@ from aiogram.types import (
     ReplyKeyboardMarkup,
 )
 
-from .delivery import replace_or_send
-from .template import KEY, STYLES, expand
+from .delivery import replace_or_send, retire
+from .template import KEY, STYLES, LengthError, expand
 
 
 class Conflict(ValueError):
@@ -96,8 +109,24 @@ class Copydesk:
                 atomic(self.folder / "screens.json", raw)
         if not self.defaults or any(not KEY.fullmatch(k) for k in self.defaults):
             raise ValueError("Ключи экранов: строчные буквы, цифры и подчёркивания")
-        for key in self.defaults:
-            self.validate(key, self.screen(key))
+        self._edit_locks = WeakValueDictionary()
+        self.needs_review = set()
+        for key, base in self.defaults.items():
+            if buttons := base.get("buttons"):
+                rows = base.setdefault("rows", [])
+                used = {slot for row in rows for slot in row}
+                rows.extend([slot] for slot in buttons if slot not in used)
+            self.validate(key, base)
+            if key in self.edits:
+                spec = self.screen(key)
+                try:
+                    self.validate(key, spec)
+                except LengthError:
+                    self.validate(key, spec, check_bounds=False)
+                    self.needs_review.add(key)
+                    logging.getLogger(__name__).warning(
+                        "Stored screen %s exceeds updated field limits; using catalog until edited", key
+                    )
         self.reply_labels = self._reply_map()
         self.index = sqlite3.connect(
             Path(state_dir) / "index.sqlite3" if state_dir is not None else ":memory:"
@@ -128,17 +157,25 @@ class Copydesk:
     def screen(self, key):
         spec = deepcopy(self.defaults[key])
         changes = self.edits.get(key, {})
-        for prop in ("text", "entities", "rows", "photo"):
+        for prop in ("text", "entities", "photo"):
             if prop in changes:
                 spec[prop] = deepcopy(changes[prop])
+        buttons = spec.get("buttons", {})
+        if "rows" in changes:
+            rows = [[slot for slot in row if slot in buttons] for row in changes["rows"]]
+            used = {slot for row in rows for slot in row}
+            spec["rows"] = [row for row in rows if row] + [
+                [slot] for slot in buttons if slot not in used
+            ]
         for button, props in changes.get("buttons", {}).items():
-            spec["buttons"][button].update(deepcopy(props))
+            if button in buttons:
+                buttons[button].update(deepcopy(props))
         return spec
 
     def examples(self, spec):
         return {k: v["example"] for k, v in spec.get("fields", {}).items()}
 
-    def validate(self, key, spec):
+    def validate(self, key, spec, *, check_bounds=True):
         if (
             not isinstance(spec.get("title"), str)
             or not spec["title"].strip()
@@ -151,7 +188,8 @@ class Copydesk:
                 maximum = metadata["max_length"]
                 if type(maximum) is not int or not len(str(fields[name])) <= maximum <= 4096:
                     raise ValueError(f"Некорректный max_length: {name}")
-                fields[name] = "x" * maximum
+                if check_bounds:
+                    fields[name] = "x" * maximum
         if any(not KEY.fullmatch(k) for k in fields):
             raise ValueError("Неверное имя вставки")
         photo = spec.get("photo")
@@ -207,9 +245,9 @@ class Copydesk:
         current = self.screen(key)
         if revision(current) != base_revision:
             raise Conflict("Экран уже изменён. Откройте его заново")
+        self.validate(key, draft)
         if current == draft:
             return
-        self.validate(key, draft)
         labels = self._reply_map(key, draft)
         default = self.defaults[key]
         patch = {
@@ -237,9 +275,13 @@ class Copydesk:
             self._write(edits, f"Edit {key}")
         self.edits = deepcopy(edits)
         self.reply_labels = labels
+        self.needs_review.discard(key)
+
+    def _live_screen(self, key):
+        return self.defaults[key] if key in self.needs_review else self.screen(key)
 
     def render(self, key, *, fields=None, actions=None, draft=None, preview=False):
-        spec = draft if draft is not None else self.screen(key)
+        spec = draft if draft is not None else self._live_screen(key)
         examples = self.examples(spec)
         values = (
             (examples | dict(fields or {}))
@@ -257,7 +299,7 @@ class Copydesk:
         return {"text": text, "entities": entities, "parse_mode": None, "reply_markup": markup}
 
     def keyboard(self, key, *, fields=None, actions=None, draft=None, preview=False):
-        spec = draft if draft is not None else self.screen(key)
+        spec = draft if draft is not None else self._live_screen(key)
         values = fields or {}
         rows = []
         actions = actions or {}
@@ -310,43 +352,78 @@ class Copydesk:
                     "INSERT OR REPLACE INTO sent VALUES (?,?,?,?,?)", (bot, chat, msg, key, ts)
                 )
 
-    def lookup(self, bot, chat, msg):
+    def _binding(self, bot, chat, msg):
         result = self.index.execute(
             "SELECT screen FROM sent WHERE bot=? AND chat=? AND msg=? AND ts>=?",
             (bot, chat, msg, int(time.time()) - 30 * 86400),
         ).fetchone()
-        return result[0] if result and result[0] in self.defaults else None
+        return result[0] if result else None
 
-    def _begin_edit(self, msg):
-        try:
-            previous = self.lookup(msg.bot.id, msg.chat.id, msg.message_id)
-            if previous:
-                self.track(msg.bot.id, msg.chat.id, msg.message_id, None)
-            return msg.message_id, bool(previous and self.defaults[previous].get("reply"))
-        except sqlite3.Error:
-            # Never display a different screen under an ID that may still resolve to the old one.
-            logging.getLogger(__name__).exception("Index unavailable; sending a separate message")
-            return None, False
+    def lookup(self, bot, chat, msg):
+        key = self._binding(bot, chat, msg)
+        return key if key in self.defaults else None
+
+    @asynccontextmanager
+    async def _transition(self, msg, edit):
+        if not edit:
+            yield None, False
+            return
+        address = (msg.bot.id, msg.chat.id, msg.message_id)
+        async with self._edit_locks.setdefault(address, asyncio.Lock()):
+            try:
+                previous = self._binding(*address)
+                # Empty key is durable: a timed-out edit may still arrive, including after restart.
+                edit_id = None if previous == "" else msg.message_id
+                if edit_id is not None:
+                    self.track(*address, "")
+            except sqlite3.Error:
+                # Don't overwrite a message while its old binding cannot be removed.
+                logging.getLogger(__name__).exception("Index unavailable; sending a separate message")
+                previous, edit_id = None, None
+            try:
+                yield edit_id, bool(self.defaults.get(previous, {}).get("reply"))
+            except (
+                TelegramBadRequest,
+                TelegramConflictError,
+                TelegramEntityTooLarge,
+                TelegramForbiddenError,
+                TelegramMigrateToChat,
+                TelegramNotFound,
+                TelegramRetryAfter,
+                TelegramUnauthorizedError,
+                ValueError,
+            ):
+                # A definite rejection did not change the message. A timeout is ambiguous.
+                if edit_id is not None:
+                    self.track(*address, previous)
+                raise
 
     async def deliver(self, msg, key, *, edit=False, fields=None, actions=None, markup=None):
-        content = self.render(key, fields=fields, actions=actions)
+        spec = self._live_screen(key)
+        content = self.render(key, fields=fields, actions=actions, draft=spec)
         if markup is not None:
             content["reply_markup"] = markup(content["reply_markup"])
-        edit_id, must_replace = self._begin_edit(msg) if edit else (None, False)
-        mid, result = await replace_or_send(
-            msg.bot,
-            msg.chat.id,
-            edit_id,
-            bool(msg.photo),
-            content,
-            self.screen(key).get("photo"),
-            source=msg,
-            replace=must_replace,
-        )
-        try:
-            self.track(msg.bot.id, msg.chat.id, mid, key)
-        except sqlite3.Error:
-            logging.getLogger(__name__).exception("Message delivered; /edit index unavailable")
+        return await self._publish(msg, key, content, spec.get("photo"), edit)
+
+    async def _publish(self, msg, key, content, photo, edit):
+        async with self._transition(msg, edit) as (edit_id, must_replace):
+            mid, result = await replace_or_send(
+                msg.bot,
+                msg.chat.id,
+                edit_id,
+                bool(msg.photo),
+                content,
+                photo,
+                source=msg,
+                replace=must_replace,
+            )
+            try:
+                if key is not None or mid == edit_id:
+                    self.track(msg.bot.id, msg.chat.id, mid, key)
+            except sqlite3.Error:
+                logging.getLogger(__name__).exception("Message delivered; /edit index unavailable")
+            if edit_id is not None and mid != edit_id:
+                await retire(msg.bot, msg.chat.id, edit_id)
         return result
 
     async def send(self, msg, key, **options):
@@ -357,14 +434,4 @@ class Copydesk:
 
     async def leave(self, msg, text, **options):
         """Replace an editable screen with a host-owned, non-editable one."""
-        edit_id, must_replace = self._begin_edit(msg)
-        _, result = await replace_or_send(
-            msg.bot,
-            msg.chat.id,
-            edit_id,
-            bool(msg.photo),
-            dict(text=text, **options),
-            source=msg,
-            replace=must_replace,
-        )
-        return result
+        return await self._publish(msg, None, dict(text=text, **options), None, True)

@@ -7,6 +7,10 @@ TOKEN = re.compile(r"\{\{|\}\}|\{([a-z][a-z0-9_]*)\}|[{}]")
 STYLES = (None, "primary", "success", "danger")
 
 
+class LengthError(ValueError):
+    pass
+
+
 def units(text):
     return len(text.encode("utf-16-le")) // 2
 
@@ -44,7 +48,7 @@ def expand(text, entities, fields, limit=4096):
     literal(text[pos:])
     rendered = "".join(result)
     if not rendered.strip() or len(rendered) > limit:
-        raise ValueError(f"Длина после подстановки: от 1 до {limit}")
+        raise LengthError(f"Длина после подстановки: от 1 до {limit}")
     out = []
     for raw in entities:
         entity = MessageEntity.model_validate(raw)

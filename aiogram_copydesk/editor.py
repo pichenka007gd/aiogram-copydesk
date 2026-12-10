@@ -18,7 +18,7 @@ from aiogram.types import (
     Message,
 )
 
-from .delivery import replace_or_send
+from .delivery import replace_or_send, retire
 from .desk import Conflict, revision
 from .template import STYLES
 
@@ -76,6 +76,8 @@ def controls(desk, s):
     spec = s.draft
     buttons = spec.get("buttons", {})
     title = spec["title"]
+    if s.key in desk.needs_review:
+        title += "\nПока показывается исходный экран. Сократите текст или подпись кнопки и сохраните."
     if s.mode == "photo":
         return "Ответьте на это сообщение фотографией", (
             [[b("Убрать фото", "remove_photo")]] if spec.get("photo") else []
@@ -139,29 +141,34 @@ def editor_router(desk, admins):
                 s.key,
                 draft=spec,
                 preview=True,
-                fields={k: "{" + k + "}" for k in spec.get("fields", {})} if s.mode == "text" else None,
                 actions={
                     slot: s.button("x", f"pick:{i}").callback_data
                     for i, slot in enumerate(spec.get("buttons", {}))
                 },
             )
+            if s.mode == "text" and len(spec["text"]) <= (1024 if spec.get("photo") else 4096):
+                preview.update(text=spec["text"], entities=spec.get("entities", []))
             preview["link_preview_options"] = LinkPreviewOptions(is_disabled=True)
-            old = s.preview
-            s.preview, _ = await replace_or_send(bot, uid, old, s.was_photo, preview, spec.get("photo"))
+            old_preview = s.preview
+            s.preview, _ = await replace_or_send(
+                bot, uid, old_preview, s.was_photo, preview, spec.get("photo")
+            )
             s.was_photo = bool(spec.get("photo"))
-            if old and old != s.preview and s.panel:
-                await replace(bot, uid, s.panel, {"text": "Панель ниже", "reply_markup": None})
-                s.panel = 0
+            if old_preview and old_preview != s.preview:
+                await retire(bot, uid, old_preview)
         text, rows = controls(desk, s)
         content = {
             "text": text,
             "parse_mode": None,
             "reply_markup": InlineKeyboardMarkup(inline_keyboard=rows),
         }
-        if s.panel:
+        if s.panel and s.panel >= s.preview:
             await replace(bot, uid, s.panel, content)
         else:
+            old = s.panel
             s.panel = (await bot.send_message(uid, **content)).message_id
+            if old:
+                await retire(bot, uid, old)
 
     @router.message(Command("edit", "x"))
     async def open_editor(msg: Message, state: FSMContext):
@@ -215,14 +222,7 @@ def editor_router(desk, admins):
                 return await replace(call.bot, uid, s.panel, {"text": "Закрыто", "reply_markup": None})
             if cmd == "open" and not s.key and arg.isdecimal() and int(arg) < len(desk.defaults):
                 s.pick(desk, list(desk.defaults)[int(arg)])
-                # The catalogue is above the preview; retire it and put the controls below.
-                await replace(
-                    call.bot,
-                    uid,
-                    s.panel,
-                    {"text": s.draft["title"], "parse_mode": None, "reply_markup": None},
-                )
-                s.panel = 0
+                s.preview, s.panel = s.panel, 0
             elif cmd in ("next", "prev") and not s.key:
                 s.page = min(
                     (len(desk.defaults) - 1) // 8, max(0, s.page + (1 if cmd == "next" else -1))
@@ -305,7 +305,7 @@ def editor_router(desk, admins):
             else:
                 candidate["buttons"][s.slot]["text"] = msg.text
             try:
-                desk.validate(s.key, candidate)
+                desk.validate(s.key, candidate, check_bounds=s.key not in desk.needs_review)
             except ValueError as exc:
                 return await msg.answer(str(exc)[:200], parse_mode=None)
             previous, mode = s.draft, s.mode

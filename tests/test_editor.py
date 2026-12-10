@@ -7,6 +7,7 @@ from aiogram.types import Update
 from test_copydesk import CATALOG
 
 from aiogram_copydesk import Copydesk, editor_router
+from aiogram_copydesk.desk import revision
 
 
 class Wire(BaseSession):
@@ -75,6 +76,31 @@ class Editor(unittest.IsolatedAsyncioTestCase):
             b.callback_data for row in method.reply_markup.inline_keyboard for b in row if b.text == text
         )
 
+    def active_ids(self):
+        return {mid for mid, _ in self.transport.sent} - {
+            c.message_id for c in self.transport.calls if c.__api_method__ == "deleteMessage"
+        }
+
+    async def test_long_label_does_not_prevent_editing_body(self):
+        ui = self.ui
+        spec = ui.screen("sample_screen")
+        rev = revision(spec)
+        spec["buttons"]["open"]["text"] = "a" * 63 + "{value}"
+        ui.save("sample_screen", spec, rev)
+        ui.track(1, 2, 20, "sample_screen")
+        await self.update(
+            "message", self.message(2, 22, text="/edit", reply_to_message=self.message(1, 20, chat=2))
+        )
+        (preview, _), (panel, controls) = self.transport.sent
+        await self.click(2, panel, self.callback(controls, "Изменить текст"))
+        post = next(
+            c
+            for c in reversed(self.transport.calls)
+            if c.__api_method__ == "editMessageText" and c.message_id == preview
+        )
+        self.assertEqual(post.text, "Value: {value}")
+        self.assertEqual(post.reply_markup.inline_keyboard[0][0].text, "a" * 63 + "X")
+
     async def test_reply_to_group_message_private_edit_text_photo_and_publish(self):
         self.ui.track(1, -1, 50, "sample_screen")
         await self.update(
@@ -127,6 +153,7 @@ class Editor(unittest.IsolatedAsyncioTestCase):
         await self.click(2, panel, self.callback(self.transport.calls[-1], "Убрать фото"))
         new_panel, new_controls = self.transport.sent[-1]
         self.assertGreater(new_panel, panel)
+        self.assertEqual(self.active_ids(), {self.transport.sent[-2][0], new_panel})
         await self.click(2, new_panel, self.callback(new_controls, "Сохранить"))
         self.assertFalse(self.ui.screen("sample_screen").get("photo"))
 
@@ -139,7 +166,8 @@ class Editor(unittest.IsolatedAsyncioTestCase):
         await self.click(3, panel, cb)
         self.assertEqual(len(self.transport.sent), 1)
         await self.click(2, panel, cb)
-        self.assertEqual(self.transport.sent[-2][1].text, "Value: X")
+        self.assertEqual(len(self.active_ids()), 2)
+        self.assertTrue(any(getattr(c, "text", None) == "Value: X" for c in self.transport.calls))
         before = len(self.transport.sent)
         await self.click(2, panel, cb)
         self.assertEqual(len(self.transport.sent), before)
