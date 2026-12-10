@@ -86,9 +86,10 @@ def controls(desk, s):
         prompt = "новый текст" if s.mode == "text" else "новое название"
         body = f"Пришлите {prompt} в ответ на это сообщение."
         if fields:
-            body += "\n\nМожно подставить:\n" + "\n".join(
-                f"{{{k}}} — {v['description']}" for k, v in fields.items()
-            )
+            hints = "\n".join(f"{{{k}}} — {v['description']}" for k, v in fields.items())
+            body += "\n\nМожно подставить:\n" + hints
+            if len(heading) + 2 + len(body) > 4096:
+                heading, body = f"В ответ: {prompt}", hints
         return Text(Bold(heading), "\n\n", body), [[b("Назад", "back")]]
     if s.mode == "color":
         return Bold("Цвет кнопки"), [
@@ -166,10 +167,12 @@ def editor_router(desk, admins):
             if old_preview and old_preview != s.preview:
                 await retire(bot, uid, old_preview)
         text, rows = controls(desk, s)
-        content = {
-            **text.as_kwargs(),
-            "reply_markup": InlineKeyboardMarkup(inline_keyboard=rows),
-        }
+        content = text.as_kwargs()
+        if len(content["text"]) > 4096:
+            # Only the editor help is abbreviated, never the editable message or its entities.
+            plain = content["text"].replace("\n\n", "\n")
+            content = {"text": plain if len(plain) <= 4096 else plain[:4095] + "…", "parse_mode": None}
+        content["reply_markup"] = InlineKeyboardMarkup(inline_keyboard=rows)
         if s.panel and s.panel >= s.preview:
             await replace(bot, uid, s.panel, content)
         else:

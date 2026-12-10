@@ -167,6 +167,42 @@ class Editor(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(post.text, "Value: {value}")
         self.assertEqual(post.reply_markup.inline_keyboard[0][0].text, "a" * 63 + "X")
 
+    async def test_long_field_help_keeps_all_descriptions_when_compact_help_fits(self):
+        fields = {f"f{i:02}": {"description": str(i) + "x" * 191, "example": "X"} for i in range(20)}
+        self.configure({"sample_screen": {"title": "Fields", "text": "Sample", "fields": fields}})
+        await self.update("message", self.message(2, 10, text="/edit"))
+        mid, menu = self.transport.sent[-1]
+        await self.click(2, mid, self.callback(menu, "Fields"))
+        panel, controls = self.transport.sent[-1]
+        await self.click(2, panel, self.callback(controls, "Изменить текст"))
+        help_text = self.transport.calls[-1].text
+        self.assertLessEqual(len(help_text), 4096)
+        for key, field in fields.items():
+            self.assertIn("{" + key + "} — " + field["description"], help_text.splitlines())
+
+    async def test_oversized_button_description_does_not_disable_controls(self):
+        description = "a" * 4200
+        self.configure(
+            {
+                "sample_screen": {
+                    "title": "Fields",
+                    "text": "Sample",
+                    "buttons": {"go": {"text": "Go", "description": description}},
+                }
+            }
+        )
+        await self.update("message", self.message(2, 10, text="/edit"))
+        mid, menu = self.transport.sent[-1]
+        await self.click(2, mid, self.callback(menu, "Fields"))
+        preview = next(c for c in self.transport.calls if c.__api_method__ == "editMessageText")
+        await self.click(2, mid, self.callback(preview, "Go"))
+        help_panel = self.transport.calls[-1]
+        self.assertEqual(len(help_panel.text), 4096)
+        self.assertTrue(help_panel.text.endswith("…"))
+        self.assertIsNone(help_panel.parse_mode)
+        self.assertIsNone(help_panel.entities)
+        self.assertEqual(self.ui.screen("sample_screen")["buttons"]["go"]["description"], description)
+
     async def test_reply_to_group_message_private_edit_text_photo_and_publish(self):
         self.ui.track(1, -1, 50, "sample_screen")
         await self.update(
