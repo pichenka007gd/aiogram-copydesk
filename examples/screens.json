@@ -1,0 +1,9 @@
+{
+  "main_menu": {
+    "title": "Главное меню",
+    "text": "Раздел: {section}",
+    "fields": {"section": {"description": "Открытый раздел", "example": "Каталог"}},
+    "buttons": {"open": {"text": "Открыть {section}", "description": "Показывает выбранный раздел"}},
+    "rows": [["open"]]
+  }
+}
