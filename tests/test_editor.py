@@ -34,7 +34,10 @@ class Wire(BaseSession):
 
 class Editor(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.ui = Copydesk(CATALOG, None)
+        self.configure(CATALOG)
+
+    def configure(self, catalog):
+        self.ui = Copydesk(catalog, None)
         self.addCleanup(self.ui.close)
         self.transport = Wire()
         self.bot = Bot("1:offline", session=self.transport)
@@ -80,6 +83,69 @@ class Editor(unittest.IsolatedAsyncioTestCase):
         return {mid for mid, _ in self.transport.sent} - {
             c.message_id for c in self.transport.calls if c.__api_method__ == "deleteMessage"
         }
+
+    async def test_back_from_reply_editor_discards_draft_and_returns_to_matching_catalog_page(self):
+        title = "<Screen & \U0001d11e>"
+        self.configure(
+            {
+                f"page_{i}": {**CATALOG["sample_screen"], "title": title if i == 9 else f"Frame {i}"}
+                for i in range(10)
+            }
+        )
+        self.ui.track(1, 2, 20, "page_9")
+        await self.update(
+            "message", self.message(2, 22, text="/x", reply_to_message=self.message(1, 20, chat=2))
+        )
+        (preview, _), (panel, controls) = self.transport.sent
+        self.assertTrue(controls.text.startswith(title + "\n\n"))
+        (bold,) = controls.entities
+        self.assertEqual(
+            (bold.type, bold.offset, bold.length), ("bold", 0, len(title.encode("utf-16-le")) // 2)
+        )
+        await self.click(2, panel, self.callback(controls, "Изменить текст"))
+        await self.update(
+            "message", self.message(2, 23, text="Draft", reply_to_message=self.message(1, panel, chat=2))
+        )
+        self.assertIn("«Назад» отменит", self.transport.calls[-1].text)
+        await self.click(2, panel, self.callback(controls, "Назад"))
+        menu = next(c for c in reversed(self.transport.calls) if c.__api_method__ == "editMessageText")
+        self.assertEqual((menu.message_id, menu.text), (panel, "Экраны"))
+        self.assertEqual(self.active_ids(), {panel})
+        self.assertIn("Frame 8", [b.text for row in menu.reply_markup.inline_keyboard for b in row])
+        await self.click(2, panel, self.callback(controls, "Сохранить"))
+        self.assertIn("устарела", self.transport.calls[-1].text)
+        await self.click(2, panel, self.callback(menu, title))
+        post = next(
+            c
+            for c in reversed(self.transport.calls)
+            if c.__api_method__ == "editMessageText" and c.message_id == panel
+        )
+        self.assertEqual(post.text, "Value: X")
+        self.assertNotIn(preview, self.active_ids())
+        self.assertEqual(len(self.active_ids()), 2)
+
+    async def test_back_from_saved_photo_screen_keeps_photo_and_only_one_catalog(self):
+        await self.update("message", self.message(2, 10, text="/edit"))
+        preview, menu = self.transport.sent[-1]
+        await self.click(2, preview, self.callback(menu, "Sample"))
+        panel, controls = self.transport.sent[-1]
+        await self.click(2, panel, self.callback(controls, "Добавить фото"))
+        await self.update(
+            "message",
+            self.message(
+                2,
+                11,
+                photo=[{"file_id": "example", "file_unique_id": "unique", "width": 1, "height": 1}],
+                reply_to_message=self.message(1, panel, chat=2),
+            ),
+        )
+        await self.click(2, panel, self.callback(controls, "Сохранить"))
+        await self.click(2, panel, self.callback(controls, "Назад"))
+        self.assertEqual(self.active_ids(), {panel})
+        self.assertEqual(self.ui.screen("sample_screen")["photo"], "example")
+        menu = next(c for c in reversed(self.transport.calls) if c.__api_method__ == "editMessageText")
+        await self.click(2, panel, self.callback(menu, "Закрыть"))
+        self.assertEqual(self.transport.calls[-1].text, "Закрыто")
 
     async def test_long_label_does_not_prevent_editing_body(self):
         ui = self.ui

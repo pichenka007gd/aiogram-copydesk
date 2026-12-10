@@ -17,6 +17,7 @@ from aiogram.types import (
     LinkPreviewOptions,
     Message,
 )
+from aiogram.utils.formatting import Bold, Text, as_list
 
 from .delivery import replace_or_send, retire
 from .desk import Conflict, revision
@@ -72,49 +73,57 @@ def controls(desk, s):
         arrows = ([b("Назад", "prev")] if s.page else []) + (
             [b("Дальше", "next")] if (s.page + 1) * 8 < len(keys) else []
         )
-        return "Экраны", rows + ([arrows] if arrows else []) + [[b("Закрыть", "close")]]
+        return Bold("Экраны"), rows + ([arrows] if arrows else []) + [[b("Закрыть", "close")]]
     spec = s.draft
     buttons = spec.get("buttons", {})
-    title = spec["title"]
-    if s.key in desk.needs_review:
-        title += "\nПока показывается исходный экран. Сократите текст или подпись кнопки и сохраните."
     if s.mode == "photo":
-        return "Ответьте на это сообщение фотографией", (
+        return Text(Bold("Фото"), "\n\nПришлите фотографию в ответ на это сообщение."), (
             [[b("Убрать фото", "remove_photo")]] if spec.get("photo") else []
         ) + [[b("Назад", "back")]]
     if s.mode in ("text", "label"):
         fields = spec.get("fields", {}) if s.mode == "text" or not spec.get("reply") else {}
-        text = "Ответьте на это сообщение новым " + (
-            "текстом" if s.mode == "text" else "названием кнопки"
-        )
-        if s.mode == "label":
-            text = spec["buttons"][s.slot]["text"] + "\n" + text
-        return text + "".join(f"\n{{{k}}} — {v['description']}" for k, v in fields.items()), [
-            [b("Назад", "back")]
-        ]
+        heading = "Текст экрана" if s.mode == "text" else f"Название кнопки: {buttons[s.slot]['text']}"
+        prompt = "новый текст" if s.mode == "text" else "новое название"
+        body = f"Пришлите {prompt} в ответ на это сообщение."
+        if fields:
+            body += "\n\nМожно подставить:\n" + "\n".join(
+                f"{{{k}}} — {v['description']}" for k, v in fields.items()
+            )
+        return Text(Bold(heading), "\n\n", body), [[b("Назад", "back")]]
     if s.mode == "color":
-        return "Цвет кнопки", [[b(name, f"color:{i}", STYLES[i])] for i, name in enumerate(COLORS)] + [
+        return Bold("Цвет кнопки"), [
+            [b(name, f"color:{i}", STYLES[i])] for i, name in enumerate(COLORS)
+        ] + [[b("Назад", "back")]]
+    if s.mode == "move":
+        return Text(Bold("Положение кнопки"), "\n\nНажмите соседнюю кнопку в примере выше."), [
             [b("Назад", "back")]
         ]
-    if s.mode == "move":
-        return "Выберите соседнюю кнопку в примере", [[b("Назад", "back")]]
     if s.mode == "place":
-        return f"Куда относительно «{buttons[s.target]['text']}»?", [
+        return Text(
+            Bold("Положение кнопки"), f"\n\nКуда поставить относительно «{buttons[s.target]['text']}»?"
+        ), [
             [b("Слева", "move:before"), b("Справа", "move:after")],
             [b("Строкой выше", "move:above"), b("Строкой ниже", "move:below")],
             [b("Назад", "back")],
         ]
     if s.slot:
         btn = buttons[s.slot]
-        return f"{btn['text']}\n{btn['description']}", [
+        return Text(Bold(btn["text"]), "\n\n", btn["description"]), [
             [b("Название", "label"), b("Цвет", "palette")]
         ] + ([[b("Переместить", "move")]] if len(buttons) > 1 else []) + [[b("К экрану", "root")]]
-    return title + ("\nНажмите кнопку в примере, чтобы изменить её" if buttons else ""), [
+    parts = [Bold(spec["title"])]
+    if buttons:
+        parts.append("Чтобы изменить кнопку, нажмите её в примере выше.")
+    if s.key in desk.needs_review:
+        parts.append("Пока показывается исходный экран. Сократите текст или подпись кнопки и сохраните.")
+    if revision(spec) != s.base:
+        parts.append("Есть несохранённые изменения. «Назад» отменит их.")
+    return as_list(*parts, sep="\n\n"), [
         [
             b("Изменить текст", "text"),
             b("Заменить фото" if spec.get("photo") else "Добавить фото", "photo"),
         ],
-        [b("Сохранить", "save", "success"), b("Закрыть", "close")],
+        [b("Сохранить", "save", "success"), b("Назад", "catalog")],
     ]
 
 
@@ -158,8 +167,7 @@ def editor_router(desk, admins):
                 await retire(bot, uid, old_preview)
         text, rows = controls(desk, s)
         content = {
-            "text": text,
-            "parse_mode": None,
+            **text.as_kwargs(),
             "reply_markup": InlineKeyboardMarkup(inline_keyboard=rows),
         }
         if s.panel and s.panel >= s.preview:
@@ -187,6 +195,7 @@ def editor_router(desk, admins):
                 if not key:
                     return await msg.answer("Для этого сообщения нет шаблона. /edit — список экранов")
                 s.pick(desk, key)
+                s.page = list(desk.defaults).index(key) // 8
             try:
                 await paint(msg.bot, uid, s)
             except TelegramForbiddenError:
@@ -216,7 +225,7 @@ def editor_router(desk, admins):
                 return await call.answer("Панель устарела. Откройте /edit")
             if await state.get_state():
                 return await call.answer("Сначала завершите текущий ввод")
-            if cmd == "close":
+            if cmd == "close" and not s.key:
                 del sessions[uid]
                 await call.answer()
                 return await replace(call.bot, uid, s.panel, {"text": "Закрыто", "reply_markup": None})
@@ -229,6 +238,13 @@ def editor_router(desk, admins):
                 )
             elif not s.key:
                 return await call.answer("Откройте экран")
+            elif cmd == "catalog":
+                catalog = Session(page=s.page, panel=s.panel)
+                await call.answer()
+                await paint(call.bot, uid, catalog)
+                sessions[uid] = catalog
+                await retire(call.bot, uid, s.preview)
+                return
             elif cmd == "pick" and arg.isdecimal() and int(arg) < len(s.draft.get("buttons", {})):
                 slot = list(s.draft["buttons"])[int(arg)]
                 if s.mode == "move" and s.slot != slot:
